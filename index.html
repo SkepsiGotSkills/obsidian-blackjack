@@ -22,7 +22,7 @@
 }
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;background:#040706;color:var(--ivory);font-family:var(--sans);-webkit-font-smoothing:antialiased}
-button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation}
 button:disabled{cursor:default}
 input{font:inherit;color:inherit}
 .mono{font-family:var(--mono)}
@@ -535,7 +535,7 @@ function seatUI(s){
     if(S.phase!=='betting'||S.busy)return;
     S.seats.splice(S.seats.indexOf(s),1);cancelAnimationFrame(s.raf);
     if(s.conn){Host.removed.add(s.conn);s.conn=null}
-    save();render();processPending();
+    save();render();processPending();setParty(Host.state);
   };
   $('#seats').append(el);
 }
@@ -698,7 +698,7 @@ async function newRound(){
 async function run(fn){
   if(S.busy)return;S.busy=true;render();
   try{await fn()}catch(err){console.error(err);toast('Something went wrong — see console')}
-  finally{S.busy=false;render()}
+  finally{S.busy=false;render();if(S.phase==='betting')processPending()}
 }
 
 /* ================= Rendering ================= */
@@ -1013,18 +1013,19 @@ function onPlayerMsg(conn,m){
 }
 function seatConn(conn){
   if(!Host.conns.has(conn)||!conn.open)return;
-  let s=S.seats.find(x=>x.pid&&x.pid===conn.pid);
-  if(!s&&S.phase==='betting'&&!S.busy){ // seats only move between rounds, never while cards are out
-    s=S.seats.find(x=>!x.conn&&x.name.toLowerCase()===conn.pname.toLowerCase());
-    if(!s){
-      s=S.seats.find(x=>!x.conn&&/^Seat \d+$/.test(x.name)&&!x.bet);
-      if(s){s.name=conn.pname;s.bankroll=S.cfg.startBank;s.lastBet=0}
-      else if(S.seats.length<MAX_SEATS)s=addSeat(conn.pname);
-    }
+  // Same device, or same name on a seat nobody is connected to (e.g. a new tab mid-round): take that seat back.
+  let s=S.seats.find(x=>x.pid&&x.pid===conn.pid)||S.seats.find(x=>!(x.conn&&x.conn.open)&&x.name.toLowerCase()===conn.pname.toLowerCase());
+  if(!s&&S.phase==='betting'&&!S.busy){ // new seats only appear between rounds, never while cards are out
+    s=S.seats.find(x=>!x.conn&&/^Seat \d+$/.test(x.name)&&!x.bet);
+    if(s){s.name=conn.pname;s.bankroll=S.cfg.startBank;s.lastBet=0}
+    else if(S.seats.length<MAX_SEATS)s=addSeat(conn.pname);
   }
   Host.pending=Host.pending.filter(c=>c!==conn);
   if(!s){Host.pending.push(conn);syncSoon();return}
-  if(s.conn&&s.conn!==conn)try{s.conn.close()}catch{}
+  if(s.conn&&s.conn!==conn){ // tell the old tab to stop, or two tabs would keep stealing the seat back
+    const old=s.conn;Host.conns.delete(old);try{old.send({t:'kicked'})}catch{}
+    setTimeout(()=>{try{old.close()}catch{}},300);
+  }
   s.pid=conn.pid;s.conn=conn;
   if(s.ui&&document.activeElement!==s.ui.name)s.ui.name.value=s.name;
   toast(`${s.name} joined the table`);Sound.play('chip');save();render();setParty(Host.state);
@@ -1062,7 +1063,7 @@ function snap(conn){
 }
 
 /* ---------- Player (phone / PC) ---------- */
-const P={peer:null,conn:null,code:'',name:'',pid:'',st:null,retry:0,rt:0,wasTurn:false,ever:false};
+const P={peer:null,conn:null,code:'',name:'',pid:'',st:null,retry:0,rt:0,wasTurn:false,ever:false,kicked:false};
 function pref(k,v){try{if(v===undefined)return localStorage.getItem(KEY+'-'+k);localStorage.setItem(KEY+'-'+k,v)}catch{}}
 function showLanding(code){
   document.body.className='landing';
@@ -1078,42 +1079,60 @@ $('#joinForm').onsubmit=e=>{
   pref('name',name);joinTable(name,code);
 };
 function joinError(msg){
-  try{P.peer&&P.peer.destroy()}catch{}
-  P.peer=P.conn=null;P.ever=false;clearTimeout(P.rt);
+  P.st=null;clearTimeout(P.rt);
+  const peer=P.peer;P.peer=P.conn=null;P.ever=false;
+  try{peer&&peer.destroy()}catch{}
   showLanding(P.code);$('#jErr').textContent=msg;
 }
 async function joinTable(name,code){
-  Object.assign(P,{name,code,st:null,retry:0,ever:false});
+  clearTimeout(P.rt);
+  Object.assign(P,{name,code,st:null,retry:0,ever:false,kicked:false});
   P.pid=pref('pid')||(()=>{const id=Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>b.toString(16).padStart(2,'0')).join('');pref('pid',id);return id})();
   document.body.className='player';
   try{history.replaceState(null,'',`?code=${code}`)}catch{} // file:// pages may refuse; harmless
   setConn('wait','Connecting…');renderPlayer();
   if(!await loadPeer())return joinError("Couldn't reach the online service. Check your internet and try again.");
-  const peer=P.peer=new Peer({debug:0});
-  const opened=await Promise.race([new Promise(r=>peer.on('open',()=>r(true))),wait(12000).then(()=>false)]);
-  peer.on('disconnected',()=>{if(!peer.destroyed)setTimeout(()=>{if(peer.disconnected&&!peer.destroyed)peer.reconnect()},1500)});
-  peer.on('error',e=>{
-    if(e.type==='peer-unavailable'){
-      if(P.ever)reconnectSoon(); // host is probably reloading: keep trying
-      else joinError(`No table found with code ${P.code}. Check the code with your dealer.`);
-    }else if(!P.ever&&!['network','disconnected','socket-error','socket-closed','server-error'].includes(e.type))joinError('Connection failed: '+e.type);
-    else reconnectSoon();
-  });
-  if(!opened)return joinError("Couldn't reach the matchmaking server. Try again in a moment.");
+  if(!await openPeer())return joinError("Couldn't reach the matchmaking server. Try again in a moment.");
   connectHost();
 }
+// (Re)creates this phone's PeerJS identity. Resolves false if the matchmaking server can't be reached.
+function openPeer(){
+  try{P.peer&&P.peer.destroy()}catch{}
+  const peer=P.peer=new Peer({debug:0});
+  peer.on('disconnected',()=>{if(P.peer===peer&&!peer.destroyed)setTimeout(()=>{if(P.peer===peer&&peer.disconnected&&!peer.destroyed)peer.reconnect()},1500)});
+  peer.on('error',e=>{
+    if(P.peer!==peer)return;
+    if(e.type==='peer-unavailable'&&!P.ever)joinError(`No table found with code ${P.code}. Check the code with your dealer.`);
+    else if(P.ever)reconnectSoon(); // host reloading, network blip, phone waking up: keep trying
+  });
+  return Promise.race([new Promise(r=>peer.on('open',()=>r(true))),wait(12000).then(()=>false)]);
+}
 function connectHost(){
-  if(!P.peer||P.peer.destroyed)return;
+  if(!P.peer||P.peer.destroyed||P.kicked)return;
+  if(P.conn){const old=P.conn;P.conn=null;try{old.close()}catch{}}
   const c=P.conn=P.peer.connect(PREFIX+P.code,{reliable:true});
-  c.on('open',()=>{P.retry=0;P.ever=true;setConn('on',P.code);c.send({t:'hello',name:P.name,pid:P.pid})});
-  c.on('data',m=>{if(m&&m.t==='state'&&c===P.conn){P.st=m;renderPlayer()}});
+  c.on('open',()=>{if(c!==P.conn)return;P.retry=0;P.ever=true;setConn('on',P.code);c.send({t:'hello',name:P.name,pid:P.pid})});
+  c.on('data',m=>{
+    if(c!==P.conn||!m||P.kicked)return;
+    if(m.t==='state'){P.st=m;renderPlayer()}
+    else if(m.t==='kicked'){P.kicked=true;P.st=null;clearTimeout(P.rt);setConn('','Disconnected');renderPlayer();$('#pStatus').textContent='You joined this table from another tab or device. Reload to play here instead.'}
+  });
   c.on('close',()=>{if(c===P.conn)reconnectSoon()});
+  setTimeout(()=>{if(c===P.conn&&!c.open){if(P.ever)reconnectSoon();else joinError(`Couldn't connect to table ${P.code}. Check the code, or try Wi-Fi.`)}},15000);
 }
 function reconnectSoon(){
-  if(!P.peer||P.peer.destroyed)return;
+  if(!P.code||P.kicked||!document.body.classList.contains('player'))return;
   setConn('wait','Reconnecting…');clearTimeout(P.rt);
-  P.rt=setTimeout(()=>{if(P.peer.disconnected)P.peer.reconnect();connectHost()},Math.min(8000,1200*++P.retry));
+  P.rt=setTimeout(async()=>{
+    if(!P.peer||P.peer.destroyed){if(!await openPeer())return reconnectSoon()}
+    else if(P.peer.disconnected)P.peer.reconnect();
+    connectHost();
+  },Math.min(8000,1200*++P.retry));
 }
+// Phones suspend pages with the screen off: reconnect straight away when the player comes back.
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&P.ever&&!P.kicked&&!(P.conn&&P.conn.open)){P.retry=0;reconnectSoon()}
+});
 function setConn(state,text){$('#pConn').firstElementChild.className='dot '+state;$('#pCode').textContent=text}
 const tx=m=>{if(P.conn&&P.conn.open)P.conn.send(m)};
 // Cards arrive from the network: only known ranks/suits ever reach the markup.
@@ -1135,7 +1154,7 @@ function renderPlayer(){
   ps.textContent=!me?st.note||'':me.myTurn?`Your turn${me.handNo?' · '+me.handNo:''}`:
     st.phase==='betting'?(me.bet?`Bet ${fmt(me.bet)} placed · waiting for the deal`:'Place your bet'):
     st.phase==='insurance'?'Dealer shows an Ace':st.status;
-  if(me&&me.myTurn&&!P.wasTurn&&navigator.vibrate)navigator.vibrate(120);
+  if(me&&me.myTurn&&!P.wasTurn&&navigator.vibrate&&(!navigator.userActivation||navigator.userActivation.hasBeenActive))navigator.vibrate(120);
   P.wasTurn=!!(me&&me.myTurn);
   setHTML($('#pHands'),me?me.hands.map(h=>`<div class="phand${h.active?' on':''}"><div class="prow">${(h.cards||[]).map(pcard).join('')}</div><div class="badge static ${cleanCls(h.cls)}">${esc(h.txt)}</div></div>`).join(''):'');
   $('#pBank').textContent=me?fmt(+me.bankroll||0):'—';
